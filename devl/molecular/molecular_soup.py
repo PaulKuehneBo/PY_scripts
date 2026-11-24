@@ -117,6 +117,8 @@ def main(args: Sequence[str] | None = None) -> None:
         print("\n".join(library.molecule_names))
         return
 
+    chem_args.apply_args(options)
+
     try:
         cluster = create_cluster(library, options.molecule_counts)
     except (ValueError, RuntimeError) as error:

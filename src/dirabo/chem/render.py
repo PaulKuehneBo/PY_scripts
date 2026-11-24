@@ -5,14 +5,9 @@ from vpython import color, curve, cylinder, rate, scene, sphere, vector
 
 from dirabo.chem.keybd_handler import bind_keyboard_controls
 from dirabo.chem.math import Vec3
-from dirabo.chem.particles import (
-    SIMULATION_DT,
-    SIMULATION_STEPS_PER_FRAME,
-    TRACE_MARKER_INTERVAL_SECONDS,
-    TRACE_POINT_LIMIT,
-    Molecule,
-    NuclearTrace,
-)
+from dirabo.chem.types import ChemGlobals as cg
+from dirabo.chem.particles import Molecule, NuclearTrace
+
 from dirabo.chem.molecule_cluster import MoleculeCluster
 from dirabo.chem.psystems import PERIODIC_SYSTEM, get_color
 
@@ -29,7 +24,7 @@ def _record_nuclear_trace(
     trace.positions.append(position)
     trace.visual.append(pos=vector(*position))
 
-    if sample_index % TRACE_POINT_LIMIT == 0:
+    if sample_index % cg.TRACE_POINT_LIMIT == 0:
         trace.visual.clear()
         for saved_position in trace.positions:
             trace.visual.append(pos=vector(*saved_position))
@@ -73,19 +68,15 @@ def show_molecules(molecules: MoleculeCluster, *, start_paused: bool = False) ->
     electrons = molecules.electrons
     bonds = molecules.bonds
     lone_pairs = molecules.lone_pairs
-    if TRACE_POINT_LIMIT < 2:
-        raise ValueError("TRACE_POINT_LIMIT muss mindestens 2 sein")
-    if TRACE_MARKER_INTERVAL_SECONDS <= 0:
-        raise ValueError("Das Trace-Marker-Intervall muss positiv sein")
-    simulation_frame_dt = SIMULATION_DT * SIMULATION_STEPS_PER_FRAME
+    simulation_frame_dt = cg.SIMULATION_DT * cg.SIMULATION_STEPS_PER_FRAME
     if simulation_frame_dt <= 0:
         raise ValueError("Die Simulationszeit pro Bild muss positiv sein")
     points_per_second = 1 / simulation_frame_dt
     marker_interval = max(
         1,
-        round(points_per_second * TRACE_MARKER_INTERVAL_SECONDS),
+        round(points_per_second * cg.TRACE_MARKER_INTERVAL_SECONDS),
     )
-    marker_capacity = ceil(TRACE_POINT_LIMIT / marker_interval) + 1
+    marker_capacity = ceil(cg.TRACE_POINT_LIMIT / marker_interval) + 1
     atom_ids = [atom.atom_id for atom in atoms]
     if len(atom_ids) != len(set(atom_ids)):
         raise ValueError("Atom-IDs müssen über alle Moleküle hinweg eindeutig sein")
@@ -103,12 +94,12 @@ def show_molecules(molecules: MoleculeCluster, *, start_paused: bool = False) ->
 
     traces = {
         atom.atom_id: NuclearTrace(
-            positions=deque([atom.position], maxlen=TRACE_POINT_LIMIT),
+            positions=deque([atom.position], maxlen=cg.TRACE_POINT_LIMIT),
             visual=curve(
                 pos=[vector(*atom.position)],
                 color=color.cyan,
                 radius=0.004,
-                retain=TRACE_POINT_LIMIT,
+                retain=cg.TRACE_POINT_LIMIT,
             ),
         )
         for atom in atoms
@@ -192,9 +183,9 @@ def show_molecules(molecules: MoleculeCluster, *, start_paused: bool = False) ->
         rate(60)
         if controls.paused:
             continue
-        for _ in range(SIMULATION_STEPS_PER_FRAME):
+        for _ in range(cg.SIMULATION_STEPS_PER_FRAME):
             molecules.integrate(
-                SIMULATION_DT,
+                cg.SIMULATION_DT,
                 inter_molecular_bond_forces_enabled=controls.inter_molecular_bond_forces_enabled,
             )
 

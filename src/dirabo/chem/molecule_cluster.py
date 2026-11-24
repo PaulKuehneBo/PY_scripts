@@ -4,26 +4,17 @@ from math import cos, isfinite, pi, sin, sqrt
 from random import Random, gauss
 
 from .args import CHEM_RENDER_ARGS
+from .types import ChemGlobals as cg
 from .math import Vec3, add, length, scale, subtract
 from .particles import (
-    BOND_MINIMUM_LENGTH,
-    BROWNIAN_VELOCITY_AMPLITUDE,
-    DAMPING_FACTOR,
-    DAMPING_REFERENCE_DT,
-    LONE_PAIR_BROWNIAN_VELOCITY_FACTOR,
-    NUCLEUS_REPULSION_FACTOR,
     Atom,
     Bond,
-    CoulombForceModel,
     Electron,
     ElectronPair,
     Molecule,
     ParticleState,
 )
-
-PLACEMENT_RADIUS_FACTOR = 3.0
-PLACEMENT_SEARCH_LIMIT = 256
-PLACEMENT_SEARCH_TOLERANCE = 1e-5
+from .coulomb_force import CoulombForceModel
 
 
 def _default_force_model() -> CoulombForceModel:
@@ -179,7 +170,7 @@ class MoleculeCluster:
                 None,
                 bond_minimum_lengths_by_electron_id.get(
                     electron.electron_id,
-                    BOND_MINIMUM_LENGTH,
+                    cg.BOND_MINIMUM_LENGTH,
                 ),
             )
             for electron in self.electrons
@@ -235,11 +226,9 @@ class MoleculeCluster:
 
     @staticmethod
     def placement_radius(atom: Atom) -> float:
-        if not isfinite(PLACEMENT_RADIUS_FACTOR) or PLACEMENT_RADIUS_FACTOR < 0:
-            raise ValueError("PLACEMENT_RADIUS_FACTOR muss endlich und nicht negativ sein")
         if not isfinite(atom.electron_radius) or atom.electron_radius < 0:
             raise ValueError("Darstellungsradien müssen endlich und nicht negativ sein")
-        radius = atom.electron_radius * PLACEMENT_RADIUS_FACTOR
+        radius = atom.electron_radius * cg.PLACEMENT_RADIUS_FACTOR
         if not isfinite(radius) or radius < 0:
             raise ValueError("Platzierungsradien müssen endlich und nicht negativ sein")
         return radius
@@ -317,10 +306,10 @@ class MoleculeCluster:
         else:
             raise ValueError("Für das Molekül wurde keine kollisionsfreie Startposition gefunden")
 
-        step = max(maximum_pair_radius / 4.0, distance / PLACEMENT_SEARCH_LIMIT, 1e-3)
+        step = max(maximum_pair_radius / 4.0, distance / cg.PLACEMENT_SEARCH_LIMIT, 1e-3)
         safe_distance = distance
         colliding_distance: float | None = None
-        for _ in range(PLACEMENT_SEARCH_LIMIT):
+        for _ in range(cg.PLACEMENT_SEARCH_LIMIT):
             candidate_distance = max(0.0, safe_distance - step)
             candidate_center = add(cluster_center, scale(direction, candidate_distance))
             if self._overlaps_at(
@@ -337,7 +326,7 @@ class MoleculeCluster:
 
         if colliding_distance is not None:
             for _ in range(48):
-                if safe_distance - colliding_distance <= PLACEMENT_SEARCH_TOLERANCE:
+                if safe_distance - colliding_distance <= cg.PLACEMENT_SEARCH_TOLERANCE:
                     break
                 middle_distance = (safe_distance + colliding_distance) / 2.0
                 middle_center = add(cluster_center, scale(direction, middle_distance))
@@ -369,16 +358,12 @@ class MoleculeCluster:
 
     @staticmethod
     def brownian_velocity_kick(dt: float, velocity_factor: float = 1.0) -> Vec3:
-        if BROWNIAN_VELOCITY_AMPLITUDE < 0:
-            raise ValueError("Die Brownsche Bewegungsamplitude darf nicht negativ sein")
-        if DAMPING_REFERENCE_DT <= 0:
-            raise ValueError("Das Dämpfungs-Referenzintervall muss positiv sein")
         if dt < 0:
             raise ValueError("Der Simulationszeitschritt darf nicht negativ sein")
         if velocity_factor < 0:
             raise ValueError("Der Brownsche Geschwindigkeitsfaktor darf nicht negativ sein")
 
-        scale_value = BROWNIAN_VELOCITY_AMPLITUDE * velocity_factor * sqrt(dt / DAMPING_REFERENCE_DT)
+        scale_value = cg.BROWNIAN_VELOCITY_AMPLITUDE * velocity_factor * sqrt(dt / cg.DAMPING_REFERENCE_DT)
         return gauss(0.0, scale_value), gauss(0.0, scale_value), gauss(0.0, scale_value)
 
     def recenter(self, *, remove_com_velocity: bool) -> None:
@@ -439,14 +424,14 @@ class MoleculeCluster:
                     reactions_by_atom[atom.atom_id],
                     scale(
                         current_totals.nucleus_repulsions[atom.atom_id],
-                        NUCLEUS_REPULSION_FACTOR,
+                        cg.NUCLEUS_REPULSION_FACTOR,
                     ),
                 ),
                 current_totals.nucleus_electron_forces[atom.atom_id],
             )
             atom.velocity = scale(
                 add(atom.velocity, scale(applied_force, dt / atom.core_mass)),
-                DAMPING_FACTOR ** (dt / DAMPING_REFERENCE_DT),
+                cg.DAMPING_FACTOR ** (dt / cg.DAMPING_REFERENCE_DT),
             )
             atom.velocity = add(atom.velocity, self.brownian_velocity_kick(dt))
             atom.position = add(atom.position, scale(atom.velocity, dt))
@@ -465,7 +450,7 @@ class MoleculeCluster:
         for electron in self.electrons:
             atom = atoms_by_id[electron.atom_id]
             velocity_factor = (
-                LONE_PAIR_BROWNIAN_VELOCITY_FACTOR if electron.electron_id in lone_pair_electron_ids else 1.0
+                cg.LONE_PAIR_BROWNIAN_VELOCITY_FACTOR if electron.electron_id in lone_pair_electron_ids else 1.0
             )
             electron.velocity = add(
                 electron.velocity,
@@ -482,7 +467,7 @@ class MoleculeCluster:
             electron.complete_step(atom, next_forces[electron.electron_id], dt)
             electron.velocity = scale(
                 electron.velocity,
-                DAMPING_FACTOR ** (dt / DAMPING_REFERENCE_DT),
+                cg.DAMPING_FACTOR ** (dt / cg.DAMPING_REFERENCE_DT),
             )
 
         self.recenter(remove_com_velocity=True)

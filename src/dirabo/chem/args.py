@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
-from dirabo.args.check_types import non_negative_float, positive_float, positive_int
+from dirabo.args.check_types import non_negative_float, positive_float
 
 
 @dataclass
@@ -8,6 +8,18 @@ class ChemRenderArgs:
     stop_at_start: bool
     nucleus_repulsion_factor: float
     nucleus_repulsion_radius: float
+    lone_pair_length_constraint: bool = False
+
+    def apply(self, options):
+
+        def overwrite_if_not_none(attr_name):
+            if hasattr(options, attr_name):
+                value = getattr(options, attr_name)
+                if value is not None:
+                    setattr(self, attr_name, value)
+
+        for var_name in vars(self).keys():
+            overwrite_if_not_none(var_name)
 
 
 CHEM_RENDER_ARGS = ChemRenderArgs(
@@ -46,3 +58,7 @@ def add_chem_render_args(parser):
 
 
 RESERVED_OPTIONS = {"nucleus-repulsion-factor", "nucleus-repulsion-radius", "stop-at-start", "help"}
+
+
+def apply_args(options):
+    CHEM_RENDER_ARGS.apply(options)

@@ -7,7 +7,6 @@ from typing import Sequence
 from dirabo.args.check_types import non_negative_float, positive_float, positive_int
 from dirabo.chem.args import add_chem_render_args, CHEM_RENDER_ARGS
 from dirabo.chem.molecule_cluster import MoleculeCluster
-from dirabo.chem.particles import CoulombForceModel
 from dirabo.chem.render import show_molecules
 from dirabo.chem.water import create_water_molecule
 
@@ -54,12 +53,10 @@ def _parse_args(args: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(args: Sequence[str] | None = None) -> None:
     options = _parse_args(args)
+    CHEM_RENDER_ARGS.apply(options)
+
     show_molecules(
-        create_water_cluster(
-            options.lake_size,
-            nucleus_repulsion_factor=CHEM_RENDER_ARGS.nucleus_repulsion_factor,
-            nucleus_repulsion_radius=CHEM_RENDER_ARGS.nucleus_repulsion_radius,
-        ),
+        create_water_cluster(options.lake_size),
         start_paused=CHEM_RENDER_ARGS.stop_at_start,
     )
 

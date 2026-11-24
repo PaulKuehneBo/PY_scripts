@@ -4,10 +4,8 @@ from typing import Any
 
 from vpython import scene
 
-from dirabo.chem.particles import (
-    ELECTRON_DISPLAY_RADIUS,
-    NuclearTrace,
-)
+from dirabo.chem.types import ChemGlobals as cg
+from dirabo.chem.particles import NuclearTrace
 from dirabo.chem.molecule_cluster import MoleculeCluster
 
 
@@ -37,7 +35,7 @@ class KeyboardControls:
             self.small_nuclei = not self.small_nuclei
             for atom in self.molecules.atoms:
                 if atom.visual is not None:
-                    atom.visual.radius = ELECTRON_DISPLAY_RADIUS if self.small_nuclei else atom.normal_display_radius
+                    atom.visual.radius = cg.ELECTRON_DISPLAY_RADIUS if self.small_nuclei else atom.normal_display_radius
             state = "klein" if self.small_nuclei else "normal"
             print(f"Atomkerne: {state}")
         elif key == "m":
