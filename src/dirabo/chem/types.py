@@ -1,4 +1,15 @@
 from math import isfinite
+from enum import Enum
+
+
+class ParticleType(str, Enum):
+    """Enumeration of particle types in the chemistry module."""
+
+    ATOM = "atom"
+    NUCLEUS = "nucleus"
+    ELECTRON = "electron"
+    LONE_PAIR = "lone_pair"
+    BOND = "bond"
 
 
 class ChemGlobals:

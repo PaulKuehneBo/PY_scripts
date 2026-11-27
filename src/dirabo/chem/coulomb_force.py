@@ -9,6 +9,7 @@ import numpy as np
 
 from dirabo.chem.args import CHEM_RENDER_ARGS
 from dirabo.chem.types import ChemGlobals as cg
+from dirabo.chem.types import ParticleType
 from dirabo.chem.particles import ParticleState, ForceTotals
 
 
@@ -62,10 +63,40 @@ class CoulombForceModel:
         *,
         inter_molecular_bond_forces_enabled: bool = True,
     ) -> ForceTotals:
+        """Berechnet die Coulomb-Kräfte zwischen allen Partikeln."""
+
+        """ich möchte das Refaktorisieren, um die Berechnung der Kräfte in Blöcke
+          zu unterteilen, die jeweils bestimmte Aufgaben erfüllen. Dies erleichtert 
+          das Verständnis und die Wartung des Codes.
+
+            Für dein konkretes Refactoring würde ich anschließend sogar noch einen Schritt weitergehen und Block 2 aufspalten in:
+
+            2A Partikelattribute
+            2B Bindungsordnungserkennung
+            2C Radienparameter
+
+            und Block 7 nochmals in:
+
+            7A intermolekulare Elektron-Kern-Korrektur
+            7B intramolekulare Elektron-Kern-Korrektur
+
+            Denn genau dort liegen später sehr wahrscheinlich die Änderungen für dein neues Modell mit:
+
+            LonePairCenter(charge=-2)
+            Render-Elektronen ohne externe Kräfte
+            Elektronenbewegung nur auf Elektronenbahnen
+            keine Federkopplung physikalischer Elektronenpaare.          
+        """
+
+        # ==========================================================
+        # BLOCK 1
+        # BASISDATEN + EARLY EXIT
+        # ==========================================================
+
         particle_count = len(particles)
         particle_ids = tuple(particle.particle_id for particle in particles)
         nucleus_indices = np.fromiter(
-            (index for index, particle in enumerate(particles) if particle.particle_type == "nucleus"),
+            (index for index, particle in enumerate(particles) if particle.particle_type == ParticleType.NUCLEUS),
             dtype=np.intp,
         )
         nucleus_atom_ids = tuple(particles[index].atom_id for index in nucleus_indices)
@@ -74,15 +105,31 @@ class CoulombForceModel:
             zero_nucleus_forces = {atom_id: (0.0, 0.0, 0.0) for atom_id in nucleus_atom_ids}
             return ForceTotals(zero_forces, zero_nucleus_forces, zero_nucleus_forces.copy())
 
+        # ==========================================================
+        # BLOCK 2
+        # PARTIKELATTRIBUTE + BINDUNGSORDNUNGEN AUFBAUEN
+        #
+        # Ergebnis:
+        #  positions
+        #  charges
+        #  atom_indices
+        #  molecule_indices
+        #  bond_orders_by_atom_pair
+        #  Radien
+        # ==========================================================
+
         positions = np.asarray([particle.position for particle in particles], dtype=np.float64)
         charges = np.asarray([particle.charge for particle in particles], dtype=np.float64)
         is_electron = np.fromiter(
-            (particle.particle_type == "electron" for particle in particles),
+            (particle.particle_type == ParticleType.ELECTRON for particle in particles),
             dtype=np.bool_,
             count=particle_count,
         )
         is_bonded_pair = np.fromiter(
-            (particle.particle_type == "electron" and particle.bond_id is not None for particle in particles),
+            (
+                particle.particle_type == ParticleType.ELECTRON and particle.bond_id is not None
+                for particle in particles
+            ),
             dtype=np.bool_,
             count=particle_count,
         )
@@ -90,6 +137,7 @@ class CoulombForceModel:
         molecule_ids = tuple(particle.molecule_id for particle in particles)
         bond_ids = tuple(particle.bond_id for particle in particles)
         pair_ids = tuple(particle.pair_id for particle in particles)
+
         atom_index_by_id = {atom_id: index for index, atom_id in enumerate(atom_ids)}
         atom_indices = np.fromiter((atom_index_by_id[atom_id] for atom_id in atom_ids), dtype=np.intp)
         bonded_atoms_by_bond_id: dict[str, set[int]] = {}
@@ -141,6 +189,17 @@ class CoulombForceModel:
             count=particle_count,
         )
 
+        # ==========================================================
+        # BLOCK 3
+        # PARTIKELPAARE ERZEUGEN UND KLASSIFIZIEREN
+        #
+        # Ergebnis:
+        #  is_electron_nucleus
+        #  is_nucleus_nucleus
+        #  is_inter_molecular
+        #  active_pairs
+        # ==========================================================
+
         first_indices, second_indices = _upper_triangle_indices(particle_count)
         first_is_electron = is_electron[first_indices]
         second_is_electron = is_electron[second_indices]
@@ -166,6 +225,16 @@ class CoulombForceModel:
         )
         active_pairs = ~skip_electron_nucleus
 
+        # ==========================================================
+        # BLOCK 4
+        # REINE COULOMB-VORBERECHNUNG
+        #
+        # Ergebnis:
+        #  displacements
+        #  distances_squared
+        #  force_scales
+        # ==========================================================
+
         displacements = positions[first_indices] - positions[second_indices]
         distances_squared = np.einsum("ij,ij->i", displacements, displacements)
         softening_squared = self.softening * self.softening
@@ -174,6 +243,12 @@ class CoulombForceModel:
         force_scales = (
             self.strength * charge_products / (softened_distances_squared * np.sqrt(softened_distances_squared))
         )
+
+        # ==========================================================
+        # BLOCK 5
+        # INTERMOLEKULARE KERNABSTOSSUNG
+        # ==========================================================
+
         inter_molecular_nucleus_pairs = is_nucleus_nucleus & is_inter_molecular
         inter_molecular_nucleus_pair_indices = np.flatnonzero(inter_molecular_nucleus_pairs)
         if inter_molecular_nucleus_pair_indices.size:
@@ -197,6 +272,15 @@ class CoulombForceModel:
             gaussian = np.exp(-np.log(10.0) * normalized_distances**2)
             multipliers = 1.0 + (self.inter_molecular_nucleus_repulsion_factor - 1.0) * gaussian
             force_scales[inter_molecular_nucleus_pair_indices] *= multipliers
+
+        # ==========================================================
+        # BLOCK 6
+        # BINDUNGSORDNUNGSKORREKTUR
+        #
+        # Einfachbindung
+        # Doppelbindung
+        # Dreifachbindung
+        # ==========================================================
 
         nucleus_pair_indices = np.flatnonzero(is_nucleus_nucleus & ~is_inter_molecular)
         if nucleus_pair_indices.size and bond_orders_by_atom_pair:
@@ -226,6 +310,15 @@ class CoulombForceModel:
                 gaussian = np.exp(-np.log(10.0) * (pair_distances / cg.BONDED_NUCLEUS_REPULSION_RADIUS) ** 2)
                 multipliers = 1.0 + (bond_orders[bonded_pair_mask] - 1.0) * gaussian
                 force_scales[bonded_pair_indices] *= multipliers
+
+        # ==========================================================
+        # BLOCK 7
+        # RADIUSMODELL
+        #
+        # Elektron-Kern-Kräfte modifizieren
+        #
+        # WICHTIG FÜR DIE NEUE MODELLIERUNG
+        # ==========================================================
 
         electron_nucleus_pair_indices = np.flatnonzero(is_electron_nucleus & active_pairs)
         radius_factors = np.ones(len(first_indices), dtype=np.float64)
@@ -288,13 +381,27 @@ class CoulombForceModel:
                 )
                 radius_factors[pair_indices] = factors
 
+        # ==========================================================
+        # BLOCK 8
+        # MODIFIKATOREN ANWENDEN
+        # ==========================================================
+
         force_scales[is_electron_nucleus] *= radius_factors[is_electron_nucleus]
         force_scales[~active_pairs] = 0.0
         pair_forces = displacements * force_scales[:, np.newaxis]
 
+        # ==========================================================
+        # BLOCK 9
+        # GESAMTKRÄFTE ALLER PARTIKEL AUFSUMMIEREN
+        # ==========================================================
+
         particle_force_values = np.zeros((particle_count, 3), dtype=np.float64)
         np.add.at(particle_force_values, first_indices, pair_forces)
         np.add.at(particle_force_values, second_indices, -pair_forces)
+        # ==========================================================
+        # BLOCK 10
+        # KERN-KERN-KRÄFTE EXTRAHIEREN
+        # ==========================================================
 
         nucleus_repulsion_values = np.zeros((particle_count, 3), dtype=np.float64)
         nucleus_nucleus_pair_indices = np.flatnonzero(is_nucleus_nucleus)
@@ -308,6 +415,11 @@ class CoulombForceModel:
             second_indices[nucleus_nucleus_pair_indices],
             -pair_forces[nucleus_nucleus_pair_indices],
         )
+
+        # ==========================================================
+        # BLOCK 11
+        # KERN-ELEKTRON-KRÄFTE EXTRAHIEREN
+        # ==========================================================
 
         nucleus_electron_values = np.zeros((particle_count, 3), dtype=np.float64)
         if electron_nucleus_pair_indices.size:
@@ -326,6 +438,13 @@ class CoulombForceModel:
             )
             np.add.at(nucleus_electron_values, owner_nucleus_indices, -target_forces)
 
+        # ==========================================================
+        # BLOCK 12
+        # ELEKTRONENPAARE SAMMELN
+        #
+        # spätere Federkopplungen
+        # ==========================================================
+
         paired_electrons: dict[str, list[int]] = {}
 
         if CHEM_RENDER_ARGS.lone_pair_length_constraint:
@@ -340,6 +459,17 @@ class CoulombForceModel:
         for pair_indices in paired_electrons.values():
             if len(pair_indices) != 2:
                 raise ValueError("Eine Bindung oder ein Elektronenpaar muss genau zwei Elektronen enthalten")
+
+        # ==========================================================
+        # BLOCK 13
+        # ELEKTRONENPAAR-FEDERN
+        #
+        # HOOKE:
+        # F = -k * x
+        #
+        # DIESER BLOCK WIRD WAHRSCHEINLICH BEI DEINER
+        # NEUEN LONE-PAIR-MODELLIERUNG ENTFERNBAR
+        # ==========================================================
 
         if paired_electrons:
             pair_first_indices = np.fromiter(
@@ -363,6 +493,11 @@ class CoulombForceModel:
             ] * pair_displacements
             np.add.at(particle_force_values, pair_first_indices, pair_force_values)
             np.add.at(particle_force_values, pair_second_indices, -pair_force_values)
+
+        # ==========================================================
+        # BLOCK 14
+        # RÜCKGABE OBJEKTE ERZEUGEN
+        # ==========================================================
 
         particle_forces = {
             particle_id: tuple(float(component) for component in particle_force_values[index])

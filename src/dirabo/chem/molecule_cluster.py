@@ -5,6 +5,7 @@ from random import Random, gauss
 
 from .args import CHEM_RENDER_ARGS
 from .types import ChemGlobals as cg
+from .types import ParticleType
 from .math import Vec3, add, length, scale, subtract
 from .particles import (
     Atom,
@@ -133,7 +134,7 @@ class MoleculeCluster:
                 atom.atom_id,
                 atom.position,
                 atom.nuclear_charge,
-                "nucleus",
+                ParticleType.NUCLEUS,
                 atom.core_mass,
                 None,
                 None,
@@ -159,7 +160,7 @@ class MoleculeCluster:
                 electron.atom_id,
                 electron.position,
                 electron.charge,
-                "electron",
+                ParticleType.ELECTRON,
                 electron.mass,
                 electron.bond_id,
                 pair_ids_by_electron.get(electron.electron_id),

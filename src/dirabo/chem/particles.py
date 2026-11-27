@@ -20,6 +20,7 @@ from .math import (
     subtract,
 )
 from dirabo.chem.types import ChemGlobals as cg
+from dirabo.chem.types import ParticleType
 
 
 @dataclass
@@ -207,7 +208,7 @@ class ParticleState:
     atom_id: str
     position: Vec3
     charge: float
-    particle_type: str
+    particle_type: ParticleType
     mass: float
     bond_id: str | None = None
     pair_id: str | None = None
@@ -359,13 +360,3 @@ class Molecule:
     def radius(self) -> float:
         molecule_center = self.center
         return max(length(subtract(atom.position, molecule_center)) + atom.electron_radius for atom in self.atoms)
-
-
-def _interaction_type(first: ParticleState, second: ParticleState) -> str:
-    first_is_electron = first.particle_type == "electron"
-    second_is_electron = second.particle_type == "electron"
-    if first_is_electron and second_is_electron:
-        return "electron-electron"
-    if not first_is_electron and not second_is_electron:
-        return "nucleus-nucleus"
-    return "electron-nucleus"
