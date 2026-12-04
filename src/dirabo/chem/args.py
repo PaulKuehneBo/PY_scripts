@@ -8,7 +8,6 @@ class ChemRenderArgs:
     stop_at_start: bool
     nucleus_repulsion_factor: float
     nucleus_repulsion_radius: float
-    lone_pair_length_constraint: bool = False
 
     def apply(self, options):
 

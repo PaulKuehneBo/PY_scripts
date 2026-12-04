@@ -2,11 +2,8 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
-from functools import lru_cache
-from math import isfinite, sqrt
+from math import isfinite
 from typing import Any
-
-import numpy as np
 
 from .math import (
     Vec3,
@@ -119,18 +116,83 @@ class Electron:
             remove_radial_velocity(velocity, orbit_direction),
         )
 
+    def advance_around(self, center: Vec3, orbit_radius: float, dt: float) -> None:
+        relative_position = subtract(self.position, center)
+        relative_length = length(relative_position)
+        if relative_length == 0:
+            relative_position = self.direction
+            relative_length = length(relative_position)
+        if relative_length == 0:
+            raise ValueError(f"Elektron {self.electron_id} hat keine gültige Darstellungsrichtung")
+
+        orbit_direction = scale(relative_position, 1 / relative_length)
+        tangent_velocity = remove_radial_velocity(self.velocity, orbit_direction)
+        next_position = add(self.position, scale(tangent_velocity, dt))
+        next_relative_position = subtract(next_position, center)
+        next_relative_length = length(next_relative_position)
+        if next_relative_length == 0:
+            next_relative_position = orbit_direction
+            next_relative_length = 1.0
+        next_direction = scale(next_relative_position, 1 / next_relative_length)
+        self.position = add(center, scale(next_direction, orbit_radius))
+        self.velocity = remove_radial_velocity(tangent_velocity, next_direction)
+
 
 @dataclass
 class ElectronPair:
     pair_id: str
     electrons: tuple[Electron, Electron]
     visual: Any = field(default=None, init=False, repr=False, compare=False)
+    charge_center: PairChargeCenter = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if len(self.electrons) != 2:
             raise ValueError(f"Elektronenpaar {self.pair_id} muss genau zwei Elektronen enthalten")
         if self.electrons[0].electron_id == self.electrons[1].electron_id:
             raise ValueError(f"Elektronenpaar {self.pair_id} enthält ein Elektron doppelt")
+        self.charge_center = PairChargeCenter(self.pair_id, self.electrons)
+
+
+@dataclass
+class PairChargeCenter:
+    pair_id: str
+    electrons: tuple[Electron, Electron]
+    position: Vec3 = field(init=False)
+    velocity: Vec3 = field(init=False)
+    initialized: bool = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        self.position = tuple(
+            sum(electron.position[axis] for electron in self.electrons) / 2
+            for axis in range(3)
+        )
+        self.velocity = tuple(
+            sum(electron.velocity[axis] for electron in self.electrons) / 2
+            for axis in range(3)
+        )
+
+    @property
+    def particle_id(self) -> str:
+        return f"{self.pair_id}:charge"
+
+    @property
+    def atom_ids(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(electron.atom_id for electron in self.electrons))
+
+    @property
+    def mass(self) -> float:
+        return sum(electron.mass for electron in self.electrons)
+
+    def reset_from_electrons(self) -> None:
+        self.position = tuple(
+            sum(electron.position[axis] for electron in self.electrons) / 2
+            for axis in range(3)
+        )
+        self.velocity = tuple(
+            sum(electron.velocity[axis] for electron in self.electrons) / 2
+            for axis in range(3)
+        )
+        self.initialized = True
 
 
 @dataclass
@@ -140,6 +202,7 @@ class Bond:
     minimum_length: float = 3
     visual: Any = field(default=None, init=False, repr=False, compare=False)
     atom_connection_visual: Any = field(default=None, init=False, repr=False, compare=False)
+    charge_center: PairChargeCenter = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         ElectronPair(self.bond_id, self.electrons)
@@ -149,6 +212,7 @@ class Bond:
             raise ValueError(f"Bindung {self.bond_id} muss Elektronen aus zwei Atomen verbinden")
         if any(electron.bond_id != self.bond_id for electron in self.electrons):
             raise ValueError(f"Beide Elektronen müssen auf Bindung {self.bond_id} verweisen")
+        self.charge_center = PairChargeCenter(self.bond_id, self.electrons)
 
 
 def create_bond(
@@ -219,6 +283,10 @@ class ParticleState:
     electron_radius: float | None = None
     bond_minimum_length: float = cg.BOND_MINIMUM_LENGTH
     nucleus_repulsion_radius: float = 5.0
+    owner_atom_ids: tuple[str, ...] = ()
+    owner_nucleus_positions: tuple[Vec3, ...] = ()
+    owner_nuclear_radii: tuple[float | None, ...] = ()
+    interaction_positions: tuple[Vec3, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -226,75 +294,6 @@ class ForceTotals:
     particle_forces: dict[str, Vec3]
     nucleus_repulsions: dict[str, Vec3]
     nucleus_electron_forces: dict[str, Vec3]
-
-
-def _nuclear_radius_force_factor(
-    distance: float,
-    first_radius: float | None,
-    second_radius: float | None = None,
-) -> float:
-    if first_radius is None:
-        return 1.0
-    if first_radius <= 0 or (second_radius is not None and second_radius <= 0):
-        raise ValueError("Kernradien müssen positiv sein")
-    combined_radius = first_radius + (second_radius or 0.0)
-    return min(1.0, distance / (2 * combined_radius))
-
-
-def _inter_molecular_nuclear_force_factor(
-    distance: float,
-    bond_minimum_length: float,
-    target_electron_radius: float | None,
-) -> float:
-    if bond_minimum_length <= 0:
-        raise ValueError("Die Mindestlänge der Bindung muss positiv sein")
-    if target_electron_radius is None:
-        return 1.0
-    if target_electron_radius <= 0:
-        raise ValueError("Elektronenbahnradius muss positiv sein")
-    cutoff_radius = bond_minimum_length + target_electron_radius
-    if distance >= cutoff_radius:
-        return 1.0
-    return (distance / cutoff_radius) ** 3
-
-
-def _nuclear_electron_coulomb_force(
-    nucleus: ParticleState,
-    electron: ParticleState,
-    strength: float,
-    softening_squared: float,
-    *,
-    inter_molecular: bool = False,
-) -> Vec3:
-    displacement = subtract(nucleus.position, electron.position)
-    distance_squared = dot(displacement, displacement)
-    distance = sqrt(distance_squared)
-    if electron.parent_nucleus_position is None:
-        radius_distance = distance
-    else:
-        radius_distance = length(subtract(nucleus.position, electron.parent_nucleus_position))
-    softened_distance_squared = distance_squared + softening_squared
-    radius_factor = (
-        _inter_molecular_nuclear_force_factor(
-            distance,
-            electron.bond_minimum_length,
-            nucleus.electron_radius,
-        )
-        if inter_molecular
-        else _nuclear_radius_force_factor(
-            radius_distance,
-            nucleus.nuclear_radius,
-            electron.parent_nuclear_radius,
-        )
-    )
-    scale_value = (
-        strength
-        * nucleus.charge
-        * electron.charge
-        / (softened_distance_squared * sqrt(softened_distance_squared))
-        * radius_factor
-    )
-    return scale(displacement, scale_value)
 
 
 @dataclass

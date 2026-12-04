@@ -90,6 +90,7 @@ def show_molecules(molecules: MoleculeCluster, *, start_paused: bool = False) ->
     atoms_by_id = {atom.atom_id: atom for atom in atoms}
     for electron in electrons:
         electron.initialize(atoms_by_id[electron.atom_id])
+    molecules.initialize_charge_centers()
     molecules.recenter(remove_com_velocity=False)
 
     traces = {

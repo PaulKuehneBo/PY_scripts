@@ -13,6 +13,7 @@ from .particles import (
     Electron,
     ElectronPair,
     Molecule,
+    PairChargeCenter,
     ParticleState,
 )
 from .coulomb_force import CoulombForceModel
@@ -57,6 +58,7 @@ class MoleculeCluster:
             raise ValueError("Mindestens ein Molekül muss simuliert werden")
         self.force_model = _default_force_model() if force_model is None else force_model
         self._rng = Random() if rng is None else rng
+        self._bond_lengths: dict[str, float] = {}
         self._refresh_particles()
 
     @staticmethod
@@ -103,31 +105,51 @@ class MoleculeCluster:
                 *item.free_electrons,
             )
         )
-        self._atoms = tuple(atom for molecule in self.molecules for atom in molecule.atoms)
-        self._atoms_by_id = {atom.atom_id: atom for atom in self._atoms}
-        self._bonds = tuple(bond for molecule in self.molecules for bond in molecule.bonds)
-        self._lone_pairs = tuple(pair for molecule in self.molecules for pair in molecule.lone_pairs)
-        self._electron_parent_atoms = tuple(self._atoms_by_id[electron.atom_id] for electron in self._electrons)
-        self._particle_states = self._calculate_particle_states()
-        self._nucleus_particle_states = self._particle_states[: len(self._atoms)]
-        self._electron_particle_states = self._particle_states[len(self._atoms) :]
-
-    def _calculate_particle_states(self) -> tuple[ParticleState, ...]:
-        molecule_ids_by_atom = {atom.atom_id: id(item) for item in self.molecules for atom in item.atoms}
-        pair_ids_by_electron = {
-            electron.electron_id: bond.bond_id
+        paired_electron_ids = {
+            electron.electron_id
             for item in self.molecules
             for bond in item.bonds
             for electron in bond.electrons
         }
-        pair_ids_by_electron.update(
-            {
-                electron.electron_id: pair.pair_id
-                for item in self.molecules
-                for pair in item.lone_pairs
-                for electron in pair.electrons
-            }
+        paired_electron_ids.update(
+            electron.electron_id
+            for item in self.molecules
+            for pair in item.lone_pairs
+            for electron in pair.electrons
         )
+        self._free_electrons = tuple(
+            electron for electron in self._electrons if electron.electron_id not in paired_electron_ids
+        )
+        self._atoms = tuple(atom for molecule in self.molecules for atom in molecule.atoms)
+        self._atoms_by_id = {atom.atom_id: atom for atom in self._atoms}
+        self._bonds = tuple(bond for molecule in self.molecules for bond in molecule.bonds)
+        for bond in self._bonds:
+            if bond.bond_id not in self._bond_lengths:
+                first_atom = self._atoms_by_id[bond.electrons[0].atom_id]
+                second_atom = self._atoms_by_id[bond.electrons[1].atom_id]
+                bond_length = length(subtract(first_atom.position, second_atom.position))
+                if bond_length <= 0:
+                    raise ValueError(f"Bindung {bond.bond_id} hat keine positive Anfangslänge")
+                self._bond_lengths[bond.bond_id] = bond_length
+        self._lone_pairs = tuple(pair for molecule in self.molecules for pair in molecule.lone_pairs)
+        self._charge_centers = tuple(
+            center
+            for molecule in self.molecules
+            for center in (
+                *(bond.charge_center for bond in molecule.bonds),
+                *(pair.charge_center for pair in molecule.lone_pairs),
+            )
+        )
+        self._charge_centers_by_id = {center.particle_id: center for center in self._charge_centers}
+        self._bonds_by_charge_center_id = {
+            bond.charge_center.particle_id: bond for bond in self._bonds
+        }
+        self._particle_states = self._calculate_particle_states()
+        self._nucleus_particle_states = self._particle_states[: len(self._atoms)]
+        self._charge_particle_states = self._particle_states[len(self._atoms) :]
+
+    def _calculate_particle_states(self) -> tuple[ParticleState, ...]:
+        molecule_ids_by_atom = {atom.atom_id: id(item) for item in self.molecules for atom in item.atoms}
         particles = [
             ParticleState(
                 f"{atom.atom_id}:nucleus",
@@ -148,12 +170,39 @@ class MoleculeCluster:
             for item in self.molecules
             for atom in item.atoms
         ]
-        bond_minimum_lengths_by_electron_id = {
-            electron.electron_id: bond.minimum_length
-            for item in self.molecules
-            for bond in item.bonds
-            for electron in bond.electrons
-        }
+        for center in self._charge_centers:
+            owner_atoms = tuple(self._atoms_by_id[atom_id] for atom_id in center.atom_ids)
+            center_position = self._charge_center_position(center, owner_atoms)
+            bond = self._bonds_by_charge_center_id.get(center.particle_id)
+            interaction_positions = (
+                self._bond_projection_positions(bond) if bond is not None else (center_position,)
+            )
+            particles.append(
+                ParticleState(
+                    center.particle_id,
+                    owner_atoms[0].atom_id,
+                    center_position,
+                    -2.0,
+                    ParticleType.BOND if bond is not None else ParticleType.LONE_PAIR,
+                    center.mass,
+                    bond_id=None if bond is None else bond.bond_id,
+                    pair_id=center.pair_id,
+                    molecule_id=molecule_ids_by_atom[owner_atoms[0].atom_id],
+                    parent_nucleus_position=tuple(
+                        sum(atom.position[axis] for atom in owner_atoms) / len(owner_atoms)
+                        for axis in range(3)
+                    ),
+                    parent_nuclear_radius=sum(atom.display_radius for atom in owner_atoms) / len(owner_atoms),
+                    electron_radius=sum(atom.electron_radius for atom in owner_atoms) / len(owner_atoms),
+                    bond_minimum_length=(
+                        cg.BOND_MINIMUM_LENGTH if bond is None else bond.minimum_length
+                    ),
+                    owner_atom_ids=center.atom_ids,
+                    owner_nucleus_positions=tuple(atom.position for atom in owner_atoms),
+                    owner_nuclear_radii=tuple(atom.display_radius for atom in owner_atoms),
+                    interaction_positions=interaction_positions,
+                )
+            )
         particles.extend(
             ParticleState(
                 electron.electron_id,
@@ -162,24 +211,110 @@ class MoleculeCluster:
                 electron.charge,
                 ParticleType.ELECTRON,
                 electron.mass,
-                electron.bond_id,
-                pair_ids_by_electron.get(electron.electron_id),
-                molecule_ids_by_atom[electron.atom_id],
-                None,
-                self._atoms_by_id[electron.atom_id].position,
-                self._atoms_by_id[electron.atom_id].display_radius,
-                None,
-                bond_minimum_lengths_by_electron_id.get(
-                    electron.electron_id,
-                    cg.BOND_MINIMUM_LENGTH,
-                ),
+                molecule_id=molecule_ids_by_atom[electron.atom_id],
+                parent_nucleus_position=self._atoms_by_id[electron.atom_id].position,
+                parent_nuclear_radius=self._atoms_by_id[electron.atom_id].display_radius,
+                owner_atom_ids=(electron.atom_id,),
+                interaction_positions=(electron.position,),
             )
-            for electron in self.electrons
+            for electron in self._free_electrons
         )
         particle_ids = [particle.particle_id for particle in particles]
         if len(particle_ids) != len(set(particle_ids)):
             raise ValueError("Partikel-IDs müssen über alle Moleküle hinweg eindeutig sein")
         return tuple(particles)
+
+    def _charge_center_position(self, center: PairChargeCenter, owner_atoms: tuple[Atom, ...]) -> tuple[float, float, float]:
+        if not center.initialized:
+            center.reset_from_electrons()
+        projections = []
+        for index, atom in enumerate(owner_atoms):
+            relative = subtract(center.position, atom.position)
+            relative_length = length(relative)
+            if relative_length == 0:
+                electron = center.electrons[min(index, len(center.electrons) - 1)]
+                relative = electron.direction
+                relative_length = length(relative)
+            if relative_length == 0:
+                raise ValueError(f"Ladungszentrum {center.pair_id} hat keine gültige Bahnausrichtung")
+            projections.append(
+                add(atom.position, scale(relative, atom.electron_radius / relative_length))
+            )
+        if len(projections) == 1:
+            center.position = projections[0]
+            return center.position
+        return tuple(
+            sum(position[axis] for position in projections) / len(projections)
+            for axis in range(3)
+        )
+
+    def _bond_projection_positions(self, bond: Bond) -> tuple[tuple[float, float, float], ...]:
+        return tuple(
+            self._project_from_center(
+                bond.charge_center.position,
+                self._atoms_by_id[electron.atom_id],
+                electron.direction,
+            )
+            for electron in bond.electrons
+        )
+
+    @staticmethod
+    def _project_from_center(
+        center_position: tuple[float, float, float],
+        atom: Atom,
+        fallback_direction: tuple[float, float, float],
+    ) -> tuple[float, float, float]:
+        relative = subtract(center_position, atom.position)
+        relative_length = length(relative)
+        if relative_length == 0:
+            relative = fallback_direction
+            relative_length = length(relative)
+        if relative_length == 0:
+            raise ValueError(f"Atom {atom.atom_id} hat keine gültige Elektronenbahnausrichtung")
+        return add(atom.position, scale(relative, atom.electron_radius / relative_length))
+
+    def initialize_charge_centers(self) -> None:
+        for center in self._charge_centers:
+            center.reset_from_electrons()
+        for pair in self._lone_pairs:
+            self._set_lone_pair_visual_positions(pair)
+        for bond in self._bonds:
+            for electron, position in zip(bond.electrons, self._bond_projection_positions(bond)):
+                electron.position = position
+
+    def _set_lone_pair_visual_positions(self, pair: ElectronPair) -> None:
+        center = pair.charge_center
+        owner = self._atoms_by_id[pair.electrons[0].atom_id]
+        self._charge_center_position(center, (owner,))
+        for electron in pair.electrons:
+            relative = subtract(electron.position, center.position)
+            if length(relative) == 0:
+                relative = electron.direction
+            relative_length = length(relative)
+            if relative_length == 0:
+                raise ValueError(f"Elektron {electron.electron_id} hat keine gültige Darstellungsrichtung")
+            electron.position = add(
+                center.position,
+                scale(relative, electron.display_radius / relative_length),
+            )
+
+    def update_pair_visual_positions(self, dt: float) -> None:
+        for pair in self._lone_pairs:
+            center = pair.charge_center
+            owner = self._atoms_by_id[pair.electrons[0].atom_id]
+            self._charge_center_position(center, (owner,))
+            for electron in pair.electrons:
+                electron.velocity = add(
+                    electron.velocity,
+                    self.brownian_velocity_kick(
+                        dt,
+                        cg.LONE_PAIR_BROWNIAN_VELOCITY_FACTOR,
+                    ),
+                )
+                electron.advance_around(center.position, electron.display_radius, dt)
+        for bond in self._bonds:
+            for electron, position in zip(bond.electrons, self._bond_projection_positions(bond)):
+                electron.position = position
 
     @property
     def electrons(self) -> tuple[Electron, ...]:
@@ -203,13 +338,35 @@ class MoleculeCluster:
             state.position = atom.position
             state.nucleus_repulsion_radius = atom.nucleus_repulsion_radius
 
-        for state, electron, parent_atom in zip(
-            self._electron_particle_states,
-            self.electrons,
-            self._electron_parent_atoms,
-        ):
+        for state in self._charge_particle_states:
+            center = self._charge_centers_by_id.get(state.particle_id)
+            if center is not None:
+                owner_atoms = tuple(self._atoms_by_id[atom_id] for atom_id in center.atom_ids)
+                bond = self._bonds_by_charge_center_id.get(center.particle_id)
+                if bond is None:
+                    state.position = self._charge_center_position(center, owner_atoms)
+                    state.interaction_positions = (state.position,)
+                else:
+                    state.interaction_positions = self._bond_projection_positions(bond)
+                    state.position = tuple(
+                        sum(position[axis] for position in state.interaction_positions)
+                        / len(state.interaction_positions)
+                        for axis in range(3)
+                    )
+                state.parent_nucleus_position = tuple(
+                    sum(atom.position[axis] for atom in owner_atoms) / len(owner_atoms)
+                    for axis in range(3)
+                )
+                state.parent_nuclear_radius = sum(atom.display_radius for atom in owner_atoms) / len(owner_atoms)
+                state.electron_radius = sum(atom.electron_radius for atom in owner_atoms) / len(owner_atoms)
+                state.owner_nucleus_positions = tuple(atom.position for atom in owner_atoms)
+                state.owner_nuclear_radii = tuple(atom.display_radius for atom in owner_atoms)
+                continue
+            electron = next(electron for electron in self.electrons if electron.electron_id == state.particle_id)
+            parent_atom = self._atoms_by_id[electron.atom_id]
             state.position = electron.position
             state.parent_nucleus_position = parent_atom.position
+            state.interaction_positions = (electron.position,)
         return self._particle_states
 
     @property
@@ -368,7 +525,9 @@ class MoleculeCluster:
         return gauss(0.0, scale_value), gauss(0.0, scale_value), gauss(0.0, scale_value)
 
     def recenter(self, *, remove_com_velocity: bool) -> None:
-        total_mass = sum(atom.core_mass for atom in self.atoms) + sum(electron.mass for electron in self.electrons)
+        total_mass = sum(atom.core_mass for atom in self.atoms) + sum(
+            center.mass for center in self._charge_centers
+        ) + sum(electron.mass for electron in self._free_electrons)
         if total_mass <= 0:
             raise ValueError("Die Gesamtmasse des Molekülsystems muss positiv sein")
 
@@ -378,7 +537,11 @@ class MoleculeCluster:
             mass_fraction = atom.core_mass / total_mass
             center_of_mass = add(center_of_mass, scale(atom.position, mass_fraction))
             center_velocity = add(center_velocity, scale(atom.velocity, mass_fraction))
-        for electron in self.electrons:
+        for center in self._charge_centers:
+            mass_fraction = center.mass / total_mass
+            center_of_mass = add(center_of_mass, scale(center.position, mass_fraction))
+            center_velocity = add(center_velocity, scale(center.velocity, mass_fraction))
+        for electron in self._free_electrons:
             mass_fraction = electron.mass / total_mass
             center_of_mass = add(center_of_mass, scale(electron.position, mass_fraction))
             center_velocity = add(center_velocity, scale(electron.velocity, mass_fraction))
@@ -391,6 +554,90 @@ class MoleculeCluster:
             electron.position = subtract(electron.position, center_of_mass)
             if remove_com_velocity:
                 electron.velocity = subtract(electron.velocity, center_velocity)
+        for center in self._charge_centers:
+            center.position = subtract(center.position, center_of_mass)
+            if remove_com_velocity:
+                center.velocity = subtract(center.velocity, center_velocity)
+
+    def _enforce_fixed_bond_lengths(self) -> None:
+        for _ in range(32):
+            maximum_error = 0.0
+            for bond in self.bonds:
+                first_atom = self._atoms_by_id[bond.electrons[0].atom_id]
+                second_atom = self._atoms_by_id[bond.electrons[1].atom_id]
+                displacement = subtract(second_atom.position, first_atom.position)
+                distance = length(displacement)
+                if distance == 0:
+                    raise ValueError(f"Bindung {bond.bond_id} ist kollabiert")
+                target_length = self._bond_lengths[bond.bond_id]
+                error = distance - target_length
+                maximum_error = max(maximum_error, abs(error))
+                direction = scale(displacement, 1 / distance)
+                first_inverse_mass = 1 / first_atom.core_mass
+                second_inverse_mass = 1 / second_atom.core_mass
+                inverse_mass_sum = first_inverse_mass + second_inverse_mass
+                correction = scale(direction, error)
+                first_atom.position = add(
+                    first_atom.position,
+                    scale(correction, first_inverse_mass / inverse_mass_sum),
+                )
+                second_atom.position = subtract(
+                    second_atom.position,
+                    scale(correction, second_inverse_mass / inverse_mass_sum),
+                )
+                relative_speed = sum(
+                    (second_atom.velocity[axis] - first_atom.velocity[axis]) * direction[axis]
+                    for axis in range(3)
+                )
+                velocity_correction = scale(direction, relative_speed)
+                first_atom.velocity = add(
+                    first_atom.velocity,
+                    scale(velocity_correction, first_inverse_mass / inverse_mass_sum),
+                )
+                second_atom.velocity = subtract(
+                    second_atom.velocity,
+                    scale(velocity_correction, second_inverse_mass / inverse_mass_sum),
+                )
+            if maximum_error <= 1e-9:
+                return
+        if any(
+            abs(
+                length(
+                    subtract(
+                        self._atoms_by_id[bond.electrons[0].atom_id].position,
+                        self._atoms_by_id[bond.electrons[1].atom_id].position,
+                    )
+                )
+                - self._bond_lengths[bond.bond_id]
+            )
+            > 1e-7
+            for bond in self.bonds
+        ):
+            raise RuntimeError("Starre Bindungslängen konnten nicht eingehalten werden")
+
+    def _orbit_constraint_reactions(
+        self,
+        forces: dict[str, Vec3],
+        atoms_by_id: dict[str, Atom],
+    ) -> dict[str, Vec3]:
+        reactions = {atom.atom_id: (0.0, 0.0, 0.0) for atom in self.atoms}
+        for center in self._charge_centers:
+            force = forces[center.particle_id]
+            owner_ids = center.atom_ids
+            owner_weight = 1.0 / len(owner_ids)
+            for atom_id in owner_ids:
+                atom = atoms_by_id[atom_id]
+                radial = subtract(center.position, atom.position)
+                radial_length = length(radial)
+                if radial_length == 0:
+                    continue
+                direction = scale(radial, 1 / radial_length)
+                radial_force = sum(force[axis] * direction[axis] for axis in range(3))
+                reactions[atom_id] = add(
+                    reactions[atom_id],
+                    scale(direction, radial_force * owner_weight),
+                )
+        return reactions
 
     def integrate(
         self,
@@ -398,72 +645,97 @@ class MoleculeCluster:
         *,
         inter_molecular_bond_forces_enabled: bool = True,
     ) -> None:
-        lone_pair_electron_ids = {
-            electron.electron_id for item in self.molecules for pair in item.lone_pairs for electron in pair.electrons
-        }
+        if not isfinite(dt) or dt < 0:
+            raise ValueError("Der Simulationszeitschritt muss endlich und nicht negativ sein")
         atoms_by_id = {atom.atom_id: atom for atom in self.atoms}
-        reactions_by_atom = {atom.atom_id: (0.0, 0.0, 0.0) for atom in self.atoms}
+        for center in self._charge_centers:
+            if not center.initialized:
+                center.reset_from_electrons()
         current_totals = self.force_model.calculate(
             self.particle_states,
             inter_molecular_bond_forces_enabled=inter_molecular_bond_forces_enabled,
         )
         current_forces = current_totals.particle_forces
+        reactions_by_atom = self._orbit_constraint_reactions(current_forces, atoms_by_id)
 
-        for electron in self.electrons:
-            atom = atoms_by_id[electron.atom_id]
-            if electron.bond_id is not None:
-                reactions_by_atom[atom.atom_id] = add(
-                    reactions_by_atom[atom.atom_id],
-                    current_forces[electron.electron_id],
-                )
-
-        old_atom_positions = {atom.atom_id: atom.position for atom in self.atoms}
-        old_atom_velocities = {atom.atom_id: atom.velocity for atom in self.atoms}
         for atom in self.atoms:
             applied_force = add(
                 add(
-                    reactions_by_atom[atom.atom_id],
                     scale(
                         current_totals.nucleus_repulsions[atom.atom_id],
                         cg.NUCLEUS_REPULSION_FACTOR,
                     ),
+                    current_totals.nucleus_electron_forces[atom.atom_id],
                 ),
-                current_totals.nucleus_electron_forces[atom.atom_id],
+                reactions_by_atom[atom.atom_id],
             )
+            atom.velocity = add(atom.velocity, scale(applied_force, dt / (2 * atom.core_mass)))
+            atom.position = add(atom.position, scale(atom.velocity, dt))
+        self._enforce_fixed_bond_lengths()
+
+        for center in self._charge_centers:
+            force = current_forces[center.particle_id]
+            if center.mass <= 0:
+                raise ValueError(f"Ladungszentrum {center.pair_id} benötigt eine positive Masse")
+            center.velocity = add(center.velocity, scale(force, dt / (2 * center.mass)))
+            center.position = add(center.position, scale(center.velocity, dt))
+            if len(center.atom_ids) == 1:
+                atom = atoms_by_id[center.atom_ids[0]]
+                relative_position = subtract(center.position, atom.position)
+                relative_length = length(relative_position)
+                if relative_length == 0:
+                    relative_position = center.electrons[0].direction
+                    relative_length = length(relative_position)
+                if relative_length == 0:
+                    raise ValueError(f"Ladungszentrum {center.pair_id} liegt im Atomkern")
+                orbit_direction = scale(relative_position, 1 / relative_length)
+                center.position = add(atom.position, scale(orbit_direction, atom.electron_radius))
+                relative_velocity = subtract(center.velocity, atom.velocity)
+                center.velocity = add(
+                    atom.velocity,
+                    subtract(
+                        relative_velocity,
+                        scale(orbit_direction, sum(
+                            relative_velocity[axis] * orbit_direction[axis] for axis in range(3)
+                        )),
+                    ),
+                )
+
+        for electron in self._free_electrons:
+            atom = atoms_by_id[electron.atom_id]
+            electron.advance(atom, current_forces[electron.electron_id], dt)
+
+        self._enforce_fixed_bond_lengths()
+        next_totals = self.force_model.calculate(
+            self.particle_states,
+            inter_molecular_bond_forces_enabled=inter_molecular_bond_forces_enabled,
+        )
+        next_forces = next_totals.particle_forces
+        next_reactions_by_atom = self._orbit_constraint_reactions(next_forces, atoms_by_id)
+        for atom in self.atoms:
+            next_force = add(
+                add(
+                    scale(
+                        next_totals.nucleus_repulsions[atom.atom_id],
+                        cg.NUCLEUS_REPULSION_FACTOR,
+                    ),
+                    next_totals.nucleus_electron_forces[atom.atom_id],
+                ),
+                next_reactions_by_atom[atom.atom_id],
+            )
+            atom.velocity = add(atom.velocity, scale(next_force, dt / (2 * atom.core_mass)))
             atom.velocity = scale(
-                add(atom.velocity, scale(applied_force, dt / atom.core_mass)),
+                add(atom.velocity, self.brownian_velocity_kick(dt)),
                 cg.DAMPING_FACTOR ** (dt / cg.DAMPING_REFERENCE_DT),
             )
-            atom.velocity = add(atom.velocity, self.brownian_velocity_kick(dt))
-            atom.position = add(atom.position, scale(atom.velocity, dt))
-
-        for electron in self.electrons:
-            atom = atoms_by_id[electron.atom_id]
-            atom_displacement = subtract(atom.position, old_atom_positions[atom.atom_id])
-            atom_velocity_change = subtract(atom.velocity, old_atom_velocities[atom.atom_id])
-            electron.position = add(electron.position, atom_displacement)
-            electron.velocity = add(electron.velocity, atom_velocity_change)
-
-        updated_forces = self.force_model.calculate(
-            self.particle_states,
-            inter_molecular_bond_forces_enabled=inter_molecular_bond_forces_enabled,
-        ).particle_forces
-        for electron in self.electrons:
-            atom = atoms_by_id[electron.atom_id]
-            velocity_factor = (
-                cg.LONE_PAIR_BROWNIAN_VELOCITY_FACTOR if electron.electron_id in lone_pair_electron_ids else 1.0
+        self._enforce_fixed_bond_lengths()
+        for center in self._charge_centers:
+            force = next_forces[center.particle_id]
+            center.velocity = scale(
+                add(center.velocity, scale(force, dt / (2 * center.mass))),
+                cg.DAMPING_FACTOR ** (dt / cg.DAMPING_REFERENCE_DT),
             )
-            electron.velocity = add(
-                electron.velocity,
-                self.brownian_velocity_kick(dt, velocity_factor),
-            )
-            electron.advance(atom, updated_forces[electron.electron_id], dt)
-
-        next_forces = self.force_model.calculate(
-            self.particle_states,
-            inter_molecular_bond_forces_enabled=inter_molecular_bond_forces_enabled,
-        ).particle_forces
-        for electron in self.electrons:
+        for electron in self._free_electrons:
             atom = atoms_by_id[electron.atom_id]
             electron.complete_step(atom, next_forces[electron.electron_id], dt)
             electron.velocity = scale(
@@ -472,3 +744,4 @@ class MoleculeCluster:
             )
 
         self.recenter(remove_com_velocity=True)
+        self.update_pair_visual_positions(dt)

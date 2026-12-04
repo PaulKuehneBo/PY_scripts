@@ -72,7 +72,18 @@ class MoleculeClusterTests(unittest.TestCase):
         self.assertEqual(len(cluster.molecules), 2)
         self.assertEqual(len(cluster.atoms), 6)
         self.assertEqual(len(cluster.electrons), 16)
-        self.assertEqual(len(cluster.particle_states), 22)
+        self.assertEqual(len(cluster.particle_states), 14)
+        pair_charge_states = [
+            state for state in cluster.particle_states if state.particle_type.value in {"bond", "lone_pair"}
+        ]
+        self.assertEqual(len(pair_charge_states), 8)
+        self.assertTrue(all(state.charge == -2.0 for state in pair_charge_states))
+        self.assertTrue(
+            all(
+                electron.electron_id not in {state.particle_id for state in cluster.particle_states}
+                for electron in cluster.electrons
+            )
+        )
         for first_atom in first.atoms:
             for second_atom in second.atoms:
                 minimum_distance = PLACEMENT_RADIUS_FACTOR * (
@@ -158,9 +169,36 @@ class MoleculeClusterTests(unittest.TestCase):
         atoms_by_id = {atom.atom_id: atom for atom in cluster.atoms}
         for electron in cluster.electrons:
             electron.initialize(atoms_by_id[electron.atom_id])
+        cluster.initialize_charge_centers()
 
         cluster.integrate(0.0)
         cluster.recenter(remove_com_velocity=False)
+
+    def test_bond_lengths_remain_at_their_initial_values(self) -> None:
+        molecule = create_water_molecule("fixed-bonds")
+        cluster = MoleculeCluster(molecule, rng=Random(7))
+        atoms_by_id = {atom.atom_id: atom for atom in cluster.atoms}
+        original_lengths = {
+            bond.bond_id: length(
+                subtract(
+                    atoms_by_id[bond.electrons[0].atom_id].position,
+                    atoms_by_id[bond.electrons[1].atom_id].position,
+                )
+            )
+            for bond in cluster.bonds
+        }
+        atoms_by_id[molecule.bonds[0].electrons[1].atom_id].position = (3.0, 0.0, 0.0)
+
+        cluster.integrate(0.0)
+
+        for bond in cluster.bonds:
+            actual_length = length(
+                subtract(
+                    atoms_by_id[bond.electrons[0].atom_id].position,
+                    atoms_by_id[bond.electrons[1].atom_id].position,
+                )
+            )
+            self.assertAlmostEqual(actual_length, original_lengths[bond.bond_id])
 
 
 if __name__ == "__main__":
