@@ -175,7 +175,7 @@ class MoleculeCluster:
             center_position = self._charge_center_position(center, owner_atoms)
             bond = self._bonds_by_charge_center_id.get(center.particle_id)
             interaction_positions = (
-                self._bond_projection_positions(bond) if bond is not None else (center_position,)
+                self._bond_charge_projection_positions(bond) if bond is not None else (center_position,)
             )
             particles.append(
                 ParticleState(
@@ -248,7 +248,7 @@ class MoleculeCluster:
             for axis in range(3)
         )
 
-    def _bond_projection_positions(self, bond: Bond) -> tuple[tuple[float, float, float], ...]:
+    def _bond_charge_projection_positions(self, bond: Bond) -> tuple[tuple[float, float, float], ...]:
         return tuple(
             self._project_from_center(
                 bond.charge_center.position,
@@ -256,6 +256,21 @@ class MoleculeCluster:
                 electron.direction,
             )
             for electron in bond.electrons
+        )
+
+    @staticmethod
+    def _bond_visual_projection_positions(bond: Bond, atoms_by_id: dict[str, Atom]) -> tuple[Vec3, Vec3]:
+        first_electron, second_electron = bond.electrons
+        first_atom = atoms_by_id[first_electron.atom_id]
+        second_atom = atoms_by_id[second_electron.atom_id]
+        axis = subtract(second_atom.position, first_atom.position)
+        axis_length = length(axis)
+        if axis_length == 0:
+            raise ValueError(f"Bindung {bond.bond_id} hat keine gültige Kernachse")
+        direction = scale(axis, 1 / axis_length)
+        return (
+            add(first_atom.position, scale(direction, first_atom.electron_radius)),
+            subtract(second_atom.position, scale(direction, second_atom.electron_radius)),
         )
 
     @staticmethod
@@ -279,7 +294,10 @@ class MoleculeCluster:
         for pair in self._lone_pairs:
             self._set_lone_pair_visual_positions(pair)
         for bond in self._bonds:
-            for electron, position in zip(bond.electrons, self._bond_projection_positions(bond)):
+            for electron, position in zip(
+                bond.electrons,
+                self._bond_visual_projection_positions(bond, self._atoms_by_id),
+            ):
                 electron.position = position
 
     def _set_lone_pair_visual_positions(self, pair: ElectronPair) -> None:
@@ -295,7 +313,10 @@ class MoleculeCluster:
                 raise ValueError(f"Elektron {electron.electron_id} hat keine gültige Darstellungsrichtung")
             electron.position = add(
                 center.position,
-                scale(relative, electron.display_radius / relative_length),
+                scale(
+                    relative,
+                    owner.electron_radius * cg.LONE_PAIR_VISUAL_RADIUS_FACTOR / relative_length,
+                ),
             )
 
     def update_pair_visual_positions(self, dt: float) -> None:
@@ -311,9 +332,16 @@ class MoleculeCluster:
                         cg.LONE_PAIR_BROWNIAN_VELOCITY_FACTOR,
                     ),
                 )
-                electron.advance_around(center.position, electron.display_radius, dt)
+                electron.advance_around(
+                    center.position,
+                    owner.electron_radius * cg.LONE_PAIR_VISUAL_RADIUS_FACTOR,
+                    dt,
+                )
         for bond in self._bonds:
-            for electron, position in zip(bond.electrons, self._bond_projection_positions(bond)):
+            for electron, position in zip(
+                bond.electrons,
+                self._bond_visual_projection_positions(bond, self._atoms_by_id),
+            ):
                 electron.position = position
 
     @property
@@ -347,7 +375,7 @@ class MoleculeCluster:
                     state.position = self._charge_center_position(center, owner_atoms)
                     state.interaction_positions = (state.position,)
                 else:
-                    state.interaction_positions = self._bond_projection_positions(bond)
+                    state.interaction_positions = self._bond_charge_projection_positions(bond)
                     state.position = tuple(
                         sum(position[axis] for position in state.interaction_positions)
                         / len(state.interaction_positions)
@@ -560,6 +588,7 @@ class MoleculeCluster:
                 center.velocity = subtract(center.velocity, center_velocity)
 
     def _enforce_fixed_bond_lengths(self) -> None:
+        converged = False
         for _ in range(32):
             maximum_error = 0.0
             for bond in self.bonds:
@@ -585,22 +614,10 @@ class MoleculeCluster:
                     second_atom.position,
                     scale(correction, second_inverse_mass / inverse_mass_sum),
                 )
-                relative_speed = sum(
-                    (second_atom.velocity[axis] - first_atom.velocity[axis]) * direction[axis]
-                    for axis in range(3)
-                )
-                velocity_correction = scale(direction, relative_speed)
-                first_atom.velocity = add(
-                    first_atom.velocity,
-                    scale(velocity_correction, first_inverse_mass / inverse_mass_sum),
-                )
-                second_atom.velocity = subtract(
-                    second_atom.velocity,
-                    scale(velocity_correction, second_inverse_mass / inverse_mass_sum),
-                )
             if maximum_error <= 1e-9:
-                return
-        if any(
+                converged = True
+                break
+        if not converged and any(
             abs(
                 length(
                     subtract(
@@ -614,6 +631,33 @@ class MoleculeCluster:
             for bond in self.bonds
         ):
             raise RuntimeError("Starre Bindungslängen konnten nicht eingehalten werden")
+        self._enforce_bond_radial_velocities()
+
+    def _enforce_bond_radial_velocities(self) -> None:
+        for bond in self.bonds:
+            first_atom = self._atoms_by_id[bond.electrons[0].atom_id]
+            second_atom = self._atoms_by_id[bond.electrons[1].atom_id]
+            displacement = subtract(second_atom.position, first_atom.position)
+            distance = length(displacement)
+            if distance == 0:
+                raise ValueError(f"Bindung {bond.bond_id} ist kollabiert")
+            direction = scale(displacement, 1 / distance)
+            relative_speed = sum(
+                (second_atom.velocity[axis] - first_atom.velocity[axis]) * direction[axis]
+                for axis in range(3)
+            )
+            velocity_correction = scale(direction, relative_speed)
+            first_inverse_mass = 1 / first_atom.core_mass
+            second_inverse_mass = 1 / second_atom.core_mass
+            inverse_mass_sum = first_inverse_mass + second_inverse_mass
+            first_atom.velocity = add(
+                first_atom.velocity,
+                scale(velocity_correction, first_inverse_mass / inverse_mass_sum),
+            )
+            second_atom.velocity = subtract(
+                second_atom.velocity,
+                scale(velocity_correction, second_inverse_mass / inverse_mass_sum),
+            )
 
     def _orbit_constraint_reactions(
         self,
@@ -705,7 +749,6 @@ class MoleculeCluster:
             atom = atoms_by_id[electron.atom_id]
             electron.advance(atom, current_forces[electron.electron_id], dt)
 
-        self._enforce_fixed_bond_lengths()
         next_totals = self.force_model.calculate(
             self.particle_states,
             inter_molecular_bond_forces_enabled=inter_molecular_bond_forces_enabled,
@@ -728,7 +771,7 @@ class MoleculeCluster:
                 add(atom.velocity, self.brownian_velocity_kick(dt)),
                 cg.DAMPING_FACTOR ** (dt / cg.DAMPING_REFERENCE_DT),
             )
-        self._enforce_fixed_bond_lengths()
+        self._enforce_bond_radial_velocities()
         for center in self._charge_centers:
             force = next_forces[center.particle_id]
             center.velocity = scale(

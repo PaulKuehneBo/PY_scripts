@@ -1,8 +1,9 @@
+from math import exp, log
 import unittest
 
 from dirabo.chem.coulomb_force import CoulombForceModel
 from dirabo.chem.particles import ParticleState
-from dirabo.chem.types import ParticleType
+from dirabo.chem.types import ChemGlobals, ParticleType
 
 
 class CoulombForceTests(unittest.TestCase):
@@ -79,6 +80,56 @@ class CoulombForceTests(unittest.TestCase):
         self.assertAlmostEqual(
             forces.nucleus_electron_forces["A"][1],
             forces.nucleus_electron_forces["B"][1],
+        )
+
+    def test_multiple_bond_order_increases_nuclear_repulsion(self) -> None:
+        nuclei = (
+            ParticleState(
+                "A:nucleus",
+                "A",
+                (0.0, 0.0, 0.0),
+                1.0,
+                ParticleType.NUCLEUS,
+                10.0,
+                molecule_id=1,
+                nuclear_radius=0.1,
+            ),
+            ParticleState(
+                "B:nucleus",
+                "B",
+                (1.0, 0.0, 0.0),
+                1.0,
+                ParticleType.NUCLEUS,
+                10.0,
+                molecule_id=1,
+                nuclear_radius=0.1,
+            ),
+        )
+        bond_centers = tuple(
+            ParticleState(
+                f"AB-{order}:charge",
+                "A",
+                (0.5, 0.0, 0.0),
+                0.0,
+                ParticleType.BOND,
+                2.0,
+                bond_id=f"AB-{order}",
+                molecule_id=1,
+                owner_atom_ids=("A", "B"),
+            )
+            for order in (1, 2)
+        )
+        model = CoulombForceModel(strength=1.0, bond_axis_stiffness=0.0)
+
+        single_order_force = model.calculate((*nuclei, bond_centers[0])).nucleus_repulsions["A"][0]
+        double_order_force = model.calculate((*nuclei, *bond_centers)).nucleus_repulsions["A"][0]
+        expected_multiplier = 1 + exp(
+            -log(10.0) / ChemGlobals.BONDED_NUCLEUS_REPULSION_RADIUS**2
+        )
+
+        self.assertAlmostEqual(
+            double_order_force,
+            single_order_force * expected_multiplier,
         )
 
     def test_bond_interactions_average_both_orbit_projections(self) -> None:

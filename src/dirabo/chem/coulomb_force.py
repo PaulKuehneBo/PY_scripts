@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from math import isfinite, sqrt
+from math import isfinite
 
 import numpy as np
 
@@ -63,6 +63,11 @@ class CoulombForceModel:
         nucleus_ordinals_by_atom = {
             particles[index].atom_id: ordinal for ordinal, index in enumerate(nucleus_indices)
         }
+        nucleus_ordinals = np.full(particle_count, -1, dtype=np.intp)
+        nucleus_ordinals[np.asarray(nucleus_indices, dtype=np.intp)] = np.arange(
+            len(nucleus_indices),
+            dtype=np.intp,
+        )
         nucleus_atom_ids = tuple(particles[index].atom_id for index in nucleus_indices)
         zero = (0.0, 0.0, 0.0)
         if particle_count < 2:
@@ -70,7 +75,7 @@ class CoulombForceModel:
             nucleus_zeros = {atom_id: zero for atom_id in nucleus_atom_ids}
             return ForceTotals(zeros, nucleus_zeros, nucleus_zeros.copy())
 
-        atom_count = len(nucleus_indices_by_atom)
+        atom_count = len(nucleus_indices)
         bond_orders: dict[int, int] = {}
         for particle in particles:
             if particle.particle_type != ParticleType.BOND:
@@ -80,171 +85,401 @@ class CoulombForceModel:
             first_atom, second_atom = sorted(
                 nucleus_ordinals_by_atom[atom_id] for atom_id in particle.owner_atom_ids
             )
-            key = first_atom * atom_count + second_atom
-            bond_orders[key] = bond_orders.get(key, 0) + 1
+            atom_pair_key = first_atom * atom_count + second_atom
+            bond_orders[atom_pair_key] = bond_orders.get(atom_pair_key, 0) + 1
+
+        interaction_sites = tuple(
+            particle.interaction_positions or (particle.position,)
+            for particle in particles
+        )
+        site_counts = np.fromiter(
+            (len(sites) for sites in interaction_sites),
+            dtype=np.intp,
+            count=particle_count,
+        )
+        maximum_site_count = int(np.max(site_counts))
+        site_positions = np.empty((particle_count, maximum_site_count, 3), dtype=np.float64)
+        owner_site_positions = np.empty_like(site_positions)
+        owner_site_radii = np.full(
+            (particle_count, maximum_site_count),
+            np.nan,
+            dtype=np.float64,
+        )
+        for particle_index, (particle, sites) in enumerate(zip(particles, interaction_sites)):
+            owner_positions = particle.owner_nucleus_positions or (
+                particle.parent_nucleus_position or particle.position,
+            )
+            owner_radii = particle.owner_nuclear_radii or (
+                particle.parent_nuclear_radius,
+            )
+            for site_index in range(maximum_site_count):
+                site_positions[particle_index, site_index] = sites[
+                    min(site_index, len(sites) - 1)
+                ]
+                owner_index = min(site_index, len(owner_positions) - 1)
+                owner_site_positions[particle_index, site_index] = owner_positions[owner_index]
+                owner_radius = owner_radii[min(site_index, len(owner_radii) - 1)]
+                if owner_radius is not None:
+                    owner_site_radii[particle_index, site_index] = owner_radius
+
+        positions = np.asarray([particle.position for particle in particles], dtype=np.float64)
+        charges = np.fromiter(
+            (particle.charge for particle in particles),
+            dtype=np.float64,
+            count=particle_count,
+        )
+        is_nucleus = np.fromiter(
+            (particle.particle_type == ParticleType.NUCLEUS for particle in particles),
+            dtype=np.bool_,
+            count=particle_count,
+        )
+        has_bond_id = np.fromiter(
+            (particle.bond_id is not None for particle in particles),
+            dtype=np.bool_,
+            count=particle_count,
+        )
+        has_molecule_id = np.fromiter(
+            (particle.molecule_id is not None for particle in particles),
+            dtype=np.bool_,
+            count=particle_count,
+        )
+        molecule_ids = np.fromiter(
+            (0 if particle.molecule_id is None else particle.molecule_id for particle in particles),
+            dtype=np.int64,
+            count=particle_count,
+        )
+        nuclear_radii = np.asarray(
+            [
+                np.nan if particle.nuclear_radius is None else particle.nuclear_radius
+                for particle in particles
+            ],
+            dtype=np.float64,
+        )
+        electron_radii = np.asarray(
+            [
+                np.nan if particle.electron_radius is None else particle.electron_radius
+                for particle in particles
+            ],
+            dtype=np.float64,
+        )
+        nucleus_repulsion_radii = np.fromiter(
+            (particle.nucleus_repulsion_radius for particle in particles),
+            dtype=np.float64,
+            count=particle_count,
+        )
+        bond_minimum_lengths = np.fromiter(
+            (particle.bond_minimum_length for particle in particles),
+            dtype=np.float64,
+            count=particle_count,
+        )
+        owner_atom_mask = np.zeros((particle_count, atom_count), dtype=np.bool_)
+        for particle_index, particle in enumerate(particles):
+            for atom_id in particle.owner_atom_ids:
+                owner_ordinal = nucleus_ordinals_by_atom.get(atom_id)
+                if owner_ordinal is not None:
+                    owner_atom_mask[particle_index, owner_ordinal] = True
 
         first_indices, second_indices = _upper_triangle_indices(particle_count)
-        particle_force_values = np.zeros((particle_count, 3), dtype=np.float64)
-        nucleus_repulsion_values = np.zeros((particle_count, 3), dtype=np.float64)
-        nucleus_charge_values = np.zeros((particle_count, 3), dtype=np.float64)
-        softening_squared = self.softening * self.softening
+        pair_count = len(first_indices)
+        first_is_nucleus = is_nucleus[first_indices]
+        second_is_nucleus = is_nucleus[second_indices]
+        is_nucleus_pair = first_is_nucleus & second_is_nucleus
+        is_nucleus_charge_pair = first_is_nucleus != second_is_nucleus
+        inter_molecular = (
+            has_molecule_id[first_indices]
+            & has_molecule_id[second_indices]
+            & (molecule_ids[first_indices] != molecule_ids[second_indices])
+        )
+        charge_particle_indices = np.where(first_is_nucleus, second_indices, first_indices)
+        target_nucleus_indices = np.where(first_is_nucleus, first_indices, second_indices)
+        active_pairs = np.ones(pair_count, dtype=np.bool_)
 
-        for first_index, second_index in zip(first_indices, second_indices):
-            first = particles[first_index]
-            second = particles[second_index]
-            first_is_nucleus = first.particle_type == ParticleType.NUCLEUS
-            second_is_nucleus = second.particle_type == ParticleType.NUCLEUS
-            is_nucleus_pair = first_is_nucleus and second_is_nucleus
-            is_nucleus_charge_pair = first_is_nucleus != second_is_nucleus
-            inter_molecular = (
-                first.molecule_id is not None
-                and second.molecule_id is not None
-                and first.molecule_id != second.molecule_id
+        nucleus_charge_pair_indices = np.flatnonzero(is_nucleus_charge_pair)
+        if nucleus_charge_pair_indices.size:
+            charge_indices = charge_particle_indices[nucleus_charge_pair_indices]
+            target_indices = target_nucleus_indices[nucleus_charge_pair_indices]
+            target_ordinals = nucleus_ordinals[target_indices]
+            charge_owns_target = owner_atom_mask[charge_indices, target_ordinals]
+            skip_nucleus_charge = (
+                ~inter_molecular[nucleus_charge_pair_indices]
+                & (has_bond_id[charge_indices] | charge_owns_target)
+            ) | (
+                inter_molecular[nucleus_charge_pair_indices]
+                & has_bond_id[charge_indices]
+                & (not inter_molecular_bond_forces_enabled)
+            )
+            active_pairs[nucleus_charge_pair_indices[skip_nucleus_charge]] = False
+
+        if not inter_molecular_bond_forces_enabled:
+            other_pair_indices = np.flatnonzero(~is_nucleus_charge_pair)
+            skip_other_pairs = inter_molecular[other_pair_indices] & (
+                has_bond_id[first_indices[other_pair_indices]]
+                | has_bond_id[second_indices[other_pair_indices]]
+            )
+            active_pairs[other_pair_indices[skip_other_pairs]] = False
+
+        pair_bond_orders = np.zeros(pair_count, dtype=np.intp)
+        intramolecular_nucleus_pair_indices = np.flatnonzero(
+            is_nucleus_pair & ~inter_molecular
+        )
+        if intramolecular_nucleus_pair_indices.size and bond_orders:
+            first_ordinals = nucleus_ordinals[first_indices[intramolecular_nucleus_pair_indices]]
+            second_ordinals = nucleus_ordinals[second_indices[intramolecular_nucleus_pair_indices]]
+            atom_pair_keys = (
+                np.minimum(first_ordinals, second_ordinals) * atom_count
+                + np.maximum(first_ordinals, second_ordinals)
+            )
+            sorted_bond_pair_keys = np.asarray(sorted(bond_orders), dtype=np.intp)
+            sorted_bond_orders = np.fromiter(
+                (bond_orders[key] for key in sorted_bond_pair_keys),
+                dtype=np.intp,
+                count=len(sorted_bond_pair_keys),
+            )
+            bond_order_locations = np.searchsorted(sorted_bond_pair_keys, atom_pair_keys)
+            matching_bond_pairs = bond_order_locations < len(sorted_bond_pair_keys)
+            matching_indices = np.flatnonzero(matching_bond_pairs)
+            matching_bond_pairs[matching_indices] = (
+                sorted_bond_pair_keys[bond_order_locations[matching_indices]]
+                == atom_pair_keys[matching_indices]
+            )
+            pair_bond_orders[intramolecular_nucleus_pair_indices[matching_bond_pairs]] = (
+                sorted_bond_orders[bond_order_locations[matching_bond_pairs]]
             )
 
-            charge_particle = second if first_is_nucleus else first
-            target_nucleus = first if first_is_nucleus else second
-            if is_nucleus_charge_pair:
-                if not inter_molecular and (
-                    charge_particle.bond_id is not None
-                    or target_nucleus.atom_id in charge_particle.owner_atom_ids
-                ):
+        pair_site_weights = 1.0 / (
+            site_counts[first_indices] * site_counts[second_indices]
+        )
+        pair_force_values = np.zeros((pair_count, 3), dtype=np.float64)
+        softening_squared = self.softening * self.softening
+
+        for first_site_index in range(maximum_site_count):
+            first_site_present = site_counts[first_indices] > first_site_index
+            for second_site_index in range(maximum_site_count):
+                active_site_indices = np.flatnonzero(
+                    active_pairs
+                    & first_site_present
+                    & (site_counts[second_indices] > second_site_index)
+                )
+                if not active_site_indices.size:
                     continue
-                if (
-                    inter_molecular
-                    and charge_particle.bond_id is not None
-                    and not inter_molecular_bond_forces_enabled
-                ):
-                    continue
-            elif (
-                inter_molecular
-                and not inter_molecular_bond_forces_enabled
-                and (first.bond_id is not None or second.bond_id is not None)
-            ):
-                continue
 
-            first_sites = first.interaction_positions or (first.position,)
-            second_sites = second.interaction_positions or (second.position,)
-            pair_weight = 1.0 / (len(first_sites) * len(second_sites))
-            pair_force = np.zeros(3, dtype=np.float64)
+                first_pair_indices = first_indices[active_site_indices]
+                second_pair_indices = second_indices[active_site_indices]
+                displacement = (
+                    site_positions[first_pair_indices, first_site_index]
+                    - site_positions[second_pair_indices, second_site_index]
+                )
+                distance_squared = np.einsum("ij,ij->i", displacement, displacement)
+                softened_squared = distance_squared + softening_squared
+                multiplier = np.ones(len(active_site_indices), dtype=np.float64)
 
-            for first_site_index, first_site in enumerate(first_sites):
-                for second_site_index, second_site in enumerate(second_sites):
-                    displacement = np.asarray(first_site) - np.asarray(second_site)
-                    distance_squared = float(np.dot(displacement, displacement))
-                    softened_squared = distance_squared + softening_squared
-                    multiplier = 1.0
+                active_nucleus_pair = is_nucleus_pair[active_site_indices]
+                active_nucleus_charge_pair = is_nucleus_charge_pair[active_site_indices]
+                active_inter_molecular = inter_molecular[active_site_indices]
+                active_first_is_nucleus = first_is_nucleus[active_site_indices]
 
-                    if is_nucleus_pair and inter_molecular:
-                        if self.inter_molecular_nucleus_repulsion_radius is None:
-                            pair_radius = (
-                                first.nucleus_repulsion_radius + second.nucleus_repulsion_radius
-                            ) / 2
-                        else:
-                            pair_radius = self.inter_molecular_nucleus_repulsion_radius
-                        if not isfinite(pair_radius) or pair_radius <= 0:
-                            raise ValueError("Paarweise Kernabstoßungsradien müssen endlich und positiv sein")
-                        distance = sqrt(distance_squared)
-                        gaussian = np.exp(-np.log(10.0) * (distance / pair_radius) ** 2)
-                        multiplier *= 1 + (
-                            self.inter_molecular_nucleus_repulsion_factor - 1
-                        ) * gaussian
-
-                    if is_nucleus_pair and not inter_molecular:
-                        first_atom_index = nucleus_ordinals_by_atom[first.atom_id]
-                        second_atom_index = nucleus_ordinals_by_atom[second.atom_id]
-                        key = (
-                            min(first_atom_index, second_atom_index) * atom_count
-                            + max(first_atom_index, second_atom_index)
+                inter_nucleus_mask = active_nucleus_pair & active_inter_molecular
+                if np.any(inter_nucleus_mask):
+                    pair_radius = (
+                        (
+                            nucleus_repulsion_radii[first_pair_indices[inter_nucleus_mask]]
+                            + nucleus_repulsion_radii[second_pair_indices[inter_nucleus_mask]]
                         )
-                        order = bond_orders.get(key, 0)
-                        if order > 1:
-                            distance = sqrt(distance_squared)
-                            gaussian = np.exp(
-                                -np.log(10.0)
-                                * (distance / cg.BONDED_NUCLEUS_REPULSION_RADIUS) ** 2
-                            )
-                            multiplier *= 1 + (order - 1) * gaussian
-
-                    if is_nucleus_charge_pair:
-                        source_site_index = (
-                            second_site_index if first_is_nucleus else first_site_index
+                        / 2
+                        if self.inter_molecular_nucleus_repulsion_radius is None
+                        else np.full(
+                            np.count_nonzero(inter_nucleus_mask),
+                            self.inter_molecular_nucleus_repulsion_radius,
+                            dtype=np.float64,
                         )
-                        if inter_molecular:
-                            bond_length = charge_particle.bond_minimum_length
-                            target_radius = target_nucleus.electron_radius
-                            if bond_length <= 0:
-                                raise ValueError("Die Mindestlänge der Bindung muss positiv sein")
-                            if target_radius is not None:
-                                if target_radius <= 0:
-                                    raise ValueError("Elektronenbahnradius muss positiv sein")
-                                cutoff = bond_length + target_radius
-                                distance = sqrt(distance_squared)
-                                if distance < cutoff:
-                                    multiplier *= (distance / cutoff) ** 3
-                        elif target_nucleus.nuclear_radius is not None:
-                            target_radius = target_nucleus.nuclear_radius
-                            if target_radius <= 0:
-                                raise ValueError("Kernradien müssen positiv sein")
-                            owner_positions = charge_particle.owner_nucleus_positions or (
-                                charge_particle.parent_nucleus_position or charge_particle.position,
-                            )
-                            owner_radii = charge_particle.owner_nuclear_radii or (
-                                charge_particle.parent_nuclear_radius,
-                            )
-                            owner_index = min(source_site_index, len(owner_positions) - 1)
-                            owner_radius = owner_radii[owner_index]
-                            if owner_radius is not None and owner_radius <= 0:
-                                raise ValueError("Kernradien müssen positiv sein")
-                            owner_position = owner_positions[owner_index]
-                            combined_radius = target_radius + (owner_radius or 0.0)
-                            nuclear_distance = np.linalg.norm(
-                                np.asarray(target_nucleus.position) - np.asarray(owner_position)
-                            )
-                            multiplier *= min(
-                                1.0,
-                                nuclear_distance / (2 * combined_radius),
-                            )
-
-                    force_scale = (
-                        self.strength
-                        * first.charge
-                        * second.charge
-                        * pair_weight
-                        * multiplier
-                        / (softened_squared * sqrt(softened_squared))
                     )
-                    pair_force += displacement * force_scale
+                    if np.any(~np.isfinite(pair_radius)) or np.any(pair_radius <= 0):
+                        raise ValueError(
+                            "Paarweise Kernabstoßungsradien müssen endlich und positiv sein"
+                        )
+                    distance = np.sqrt(distance_squared[inter_nucleus_mask])
+                    gaussian = np.exp(-np.log(10.0) * (distance / pair_radius) ** 2)
+                    multiplier[inter_nucleus_mask] *= 1 + (
+                        self.inter_molecular_nucleus_repulsion_factor - 1
+                    ) * gaussian
 
-            particle_force_values[first_index] += pair_force
-            particle_force_values[second_index] -= pair_force
-            if is_nucleus_pair:
-                nucleus_repulsion_values[first_index] += pair_force
-                nucleus_repulsion_values[second_index] -= pair_force
-            elif is_nucleus_charge_pair:
-                target_index = first_index if first_is_nucleus else second_index
-                nucleus_charge_values[target_index] += pair_force if first_is_nucleus else -pair_force
+                bonded_nucleus_mask = (
+                    active_nucleus_pair
+                    & ~active_inter_molecular
+                    & (pair_bond_orders[active_site_indices] > 1)
+                )
+                if np.any(bonded_nucleus_mask):
+                    order = pair_bond_orders[active_site_indices[bonded_nucleus_mask]]
+                    distance = np.sqrt(distance_squared[bonded_nucleus_mask])
+                    gaussian = np.exp(
+                        -np.log(10.0)
+                        * (distance / cg.BONDED_NUCLEUS_REPULSION_RADIUS) ** 2
+                    )
+                    multiplier[bonded_nucleus_mask] *= 1 + (order - 1) * gaussian
+
+                active_charge_indices = charge_particle_indices[active_site_indices]
+                active_target_indices = target_nucleus_indices[active_site_indices]
+                source_site_indices = np.where(
+                    active_first_is_nucleus,
+                    second_site_index,
+                    first_site_index,
+                )
+                inter_charge_mask = active_nucleus_charge_pair & active_inter_molecular
+                if np.any(inter_charge_mask):
+                    source_indices = active_charge_indices[inter_charge_mask]
+                    target_indices = active_target_indices[inter_charge_mask]
+                    bond_lengths = bond_minimum_lengths[source_indices]
+                    target_radii = electron_radii[target_indices]
+                    if np.any(bond_lengths <= 0):
+                        raise ValueError("Die Mindestlänge der Bindung muss positiv sein")
+                    has_target_radius = ~np.isnan(target_radii)
+                    if np.any(target_radii[has_target_radius] <= 0):
+                        raise ValueError("Elektronenbahnradius muss positiv sein")
+                    cutoff_radii = bond_lengths + np.where(
+                        has_target_radius,
+                        target_radii,
+                        0.0,
+                    )
+                    distances = np.sqrt(distance_squared[inter_charge_mask])
+                    taper = has_target_radius & (distances < cutoff_radii)
+                    factors = np.ones(len(distances), dtype=np.float64)
+                    factors[taper] = (distances[taper] / cutoff_radii[taper]) ** 3
+                    multiplier[inter_charge_mask] *= factors
+
+                intramolecular_charge_mask = (
+                    active_nucleus_charge_pair
+                    & ~active_inter_molecular
+                    & ~np.isnan(nuclear_radii[active_target_indices])
+                )
+                if np.any(intramolecular_charge_mask):
+                    source_indices = active_charge_indices[intramolecular_charge_mask]
+                    target_indices = active_target_indices[intramolecular_charge_mask]
+                    target_radii = nuclear_radii[target_indices]
+                    if np.any(target_radii <= 0):
+                        raise ValueError("Kernradien müssen positiv sein")
+                    source_site_indices_for_radius = source_site_indices[
+                        intramolecular_charge_mask
+                    ]
+                    owner_radii = owner_site_radii[
+                        source_indices,
+                        source_site_indices_for_radius,
+                    ]
+                    has_owner_radius = ~np.isnan(owner_radii)
+                    if np.any(owner_radii[has_owner_radius] <= 0):
+                        raise ValueError("Kernradien müssen positiv sein")
+                    owner_positions = owner_site_positions[
+                        source_indices,
+                        source_site_indices_for_radius,
+                    ]
+                    radius_displacement = positions[target_indices] - owner_positions
+                    nuclear_distance = np.sqrt(
+                        np.einsum("ij,ij->i", radius_displacement, radius_displacement)
+                    )
+                    combined_radii = target_radii + np.where(
+                        has_owner_radius,
+                        owner_radii,
+                        0.0,
+                    )
+                    multiplier[intramolecular_charge_mask] *= np.minimum(
+                        1.0,
+                        nuclear_distance / (2 * combined_radii),
+                    )
+
+                force_scales = (
+                    self.strength
+                    * charges[first_pair_indices]
+                    * charges[second_pair_indices]
+                    * pair_site_weights[active_site_indices]
+                    * multiplier
+                    / (softened_squared * np.sqrt(softened_squared))
+                )
+                pair_force_values[active_site_indices] += (
+                    displacement * force_scales[:, np.newaxis]
+                )
+
+        particle_force_values = np.zeros((particle_count, 3), dtype=np.float64)
+        np.add.at(particle_force_values, first_indices, pair_force_values)
+        np.add.at(particle_force_values, second_indices, -pair_force_values)
+
+        nucleus_repulsion_values = np.zeros((particle_count, 3), dtype=np.float64)
+        nucleus_pair_indices = np.flatnonzero(is_nucleus_pair)
+        np.add.at(
+            nucleus_repulsion_values,
+            first_indices[nucleus_pair_indices],
+            pair_force_values[nucleus_pair_indices],
+        )
+        np.add.at(
+            nucleus_repulsion_values,
+            second_indices[nucleus_pair_indices],
+            -pair_force_values[nucleus_pair_indices],
+        )
+
+        nucleus_charge_values = np.zeros((particle_count, 3), dtype=np.float64)
+        if nucleus_charge_pair_indices.size:
+            target_forces = np.where(
+                first_is_nucleus[nucleus_charge_pair_indices, np.newaxis],
+                pair_force_values[nucleus_charge_pair_indices],
+                -pair_force_values[nucleus_charge_pair_indices],
+            )
+            np.add.at(
+                nucleus_charge_values,
+                target_nucleus_indices[nucleus_charge_pair_indices],
+                target_forces,
+            )
 
         if self.bond_axis_stiffness:
-            for particle in particles:
-                if particle.particle_type != ParticleType.BOND:
-                    continue
-                first_index, second_index = (
-                    nucleus_indices_by_atom[atom_id] for atom_id in particle.owner_atom_ids
+            bond_indices = np.fromiter(
+                (
+                    index
+                    for index, particle in enumerate(particles)
+                    if particle.particle_type == ParticleType.BOND
+                ),
+                dtype=np.intp,
+            )
+            if bond_indices.size:
+                first_bond_nuclei = np.fromiter(
+                    (
+                        nucleus_indices_by_atom[particles[index].owner_atom_ids[0]]
+                        for index in bond_indices
+                    ),
+                    dtype=np.intp,
+                    count=len(bond_indices),
                 )
-                first_atom = particles[first_index]
-                second_atom = particles[second_index]
-                axis = np.asarray(second_atom.position) - np.asarray(first_atom.position)
-                axis_length_squared = float(np.dot(axis, axis))
-                if axis_length_squared == 0:
-                    continue
-                offset = np.asarray(particle.position) - np.asarray(first_atom.position)
-                t = float(np.clip(np.dot(offset, axis) / axis_length_squared, 0.0, 1.0))
-                closest_point = np.asarray(first_atom.position) + t * axis
-                perpendicular = np.asarray(particle.position) - closest_point
-                alignment_force = self.bond_axis_stiffness * perpendicular
-                nucleus_charge_values[first_index] += (1 - t) * alignment_force
-                nucleus_charge_values[second_index] += t * alignment_force
+                second_bond_nuclei = np.fromiter(
+                    (
+                        nucleus_indices_by_atom[particles[index].owner_atom_ids[1]]
+                        for index in bond_indices
+                    ),
+                    dtype=np.intp,
+                    count=len(bond_indices),
+                )
+                axes = positions[second_bond_nuclei] - positions[first_bond_nuclei]
+                axis_lengths_squared = np.einsum("ij,ij->i", axes, axes)
+                valid_axes = axis_lengths_squared > 0
+                if np.any(valid_axes):
+                    bond_indices = bond_indices[valid_axes]
+                    first_bond_nuclei = first_bond_nuclei[valid_axes]
+                    second_bond_nuclei = second_bond_nuclei[valid_axes]
+                    axes = axes[valid_axes]
+                    axis_lengths_squared = axis_lengths_squared[valid_axes]
+                    offsets = positions[bond_indices] - positions[first_bond_nuclei]
+                    parameters = np.clip(
+                        np.einsum("ij,ij->i", offsets, axes) / axis_lengths_squared,
+                        0.0,
+                        1.0,
+                    )
+                    perpendiculars = offsets - parameters[:, np.newaxis] * axes
+                    alignment_forces = self.bond_axis_stiffness * perpendiculars
+                    np.add.at(
+                        nucleus_charge_values,
+                        first_bond_nuclei,
+                        (1 - parameters)[:, np.newaxis] * alignment_forces,
+                    )
+                    np.add.at(
+                        nucleus_charge_values,
+                        second_bond_nuclei,
+                        parameters[:, np.newaxis] * alignment_forces,
+                    )
 
         particle_forces = {
             particle.particle_id: tuple(float(value) for value in particle_force_values[index])

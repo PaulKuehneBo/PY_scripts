@@ -31,7 +31,7 @@ class ChemGlobals:
 
     # Geschwindigkeitserhalt pro Referenzintervall: kleiner = mehr Dämpfung,
     # größer = längere Bewegung; 1.0 bedeutet keine Dämpfung.
-    DAMPING_FACTOR = 0.99
+    DAMPING_FACTOR = 0.9
     # Zeitspanne, über die DAMPING_FACTOR angewendet wird (1/60 s = 60 FPS).
     # DAMPING_REFERENCE_DT = 1 / 60
     DAMPING_REFERENCE_DT = 1 / 20
@@ -48,8 +48,10 @@ class ChemGlobals:
     # BROWNIAN_VELOCITY_AMPLITUDE = 0.02
     BROWNIAN_VELOCITY_AMPLITUDE = 0.0015
     # Separater Faktor für die Brownsche Geschwindigkeitsstreuung der Elektronen
-    # in freien Elektronenpaaren. 2.5 bedeutet 2.5-mal die Standardstreuung.
+    # in freien Elektronenpaaren.
     LONE_PAIR_BROWNIAN_VELOCITY_FACTOR = 2.5
+    # Radius der sichtbaren Lone-Pair-Elektronen relativ zum Elektronenbahnradius.
+    LONE_PAIR_VISUAL_RADIUS_FACTOR = 0.35
     # Anzahl der zuletzt gespeicherten Kernpositionen je Atom. Bei 60 Bildern/s
     # entsprechen 1000 Punkte etwa 16,7 Sekunden.
     TRACE_POINT_LIMIT = 1000
@@ -77,6 +79,9 @@ class ChemGlobals:
             raise ValueError("Die Brownsche Bewegungsamplitude darf nicht negativ sein")
         if cls.DAMPING_REFERENCE_DT <= 0:
             raise ValueError("Das Dämpfungs-Referenzintervall muss positiv sein")
+
+        if not isfinite(cls.LONE_PAIR_VISUAL_RADIUS_FACTOR) or cls.LONE_PAIR_VISUAL_RADIUS_FACTOR < 0:
+            raise ValueError("LONE_PAIR_VISUAL_RADIUS_FACTOR muss endlich und nicht negativ sein")
 
         if not isfinite(cls.PLACEMENT_RADIUS_FACTOR) or cls.PLACEMENT_RADIUS_FACTOR < 0:
             raise ValueError("PLACEMENT_RADIUS_FACTOR muss endlich und nicht negativ sein")
